@@ -15,6 +15,13 @@ run concurrently in both phases:
     • Polls all tasks concurrently → total time ≈ slowest single video
     • Downloads clips to ./clips/{shot_id}.mp4
 
+NSFW false-positive handling:
+  Both phases detect NSFW/content-policy rejections and auto-retry up to
+  MAX_NSFW_RETRIES times with progressively safer prompt sanitization:
+    Level 1 — add family-friendly prefix/suffix
+    Level 2 — also replace common trigger words with safe alternatives
+    Level 3 — ultra-minimal prompt (location + characters only)
+
 Config — create a .env file in your project directory:
   KIE_API_TOKEN=your_kie_api_key_here
   IMGBB_API_KEY=your_imgbb_api_key_here
@@ -32,6 +39,7 @@ Requirements:
 """
 
 import os
+import re
 import json
 import time
 import threading
@@ -108,11 +116,197 @@ VIDEO_MAX_WORKERS     = 5    # parallel video jobs (Phase 2)
 
 POLL_INTERVAL         = 5    # seconds between polls
 MAX_POLLS             = 120  # max wait: 120 × 5s = 10 minutes per task
+MAX_NSFW_RETRIES      = 3    # max re-attempts when NSFW false-positive detected
 
 # sora-2-image-to-video settings
 VIDEO_ASPECT_RATIO     = "landscape"  # "landscape", "portrait", or "square"
 VIDEO_N_FRAMES         = "10"         # number of frames (controls clip length)
 VIDEO_REMOVE_WATERMARK = True         # remove kie.ai watermark from output
+
+
+# ── NSFW false-positive prevention ───────────────────────────────────────────
+# Words commonly triggering NSFW filters in cartoon/animation contexts.
+# Maps trigger_word → safe_replacement (all lowercase keys).
+
+_ACTION_REPLACEMENTS = {
+    # combat / violence
+    "fight":       "play",
+    "fighting":    "playing",
+    "attack":      "approach",
+    "attacking":   "approaching",
+    "battle":      "adventure",
+    "battling":    "adventuring",
+    "kick":        "leap toward",
+    "kicking":     "leaping toward",
+    "punch":       "reach toward",
+    "punching":    "reaching toward",
+    "hit":         "touch",
+    "hitting":     "touching",
+    "strike":      "reach",
+    "striking":    "reaching",
+    "smash":       "tap",
+    "smashing":    "tapping",
+    "crush":       "press",
+    "crushing":    "pressing",
+    "destroy":     "change",
+    "destroying":  "changing",
+    "destroyed":   "changed",
+    "explode":     "burst open",
+    "exploding":   "bursting open",
+    "explosion":   "burst of light",
+    "kill":        "stop",
+    "killing":     "stopping",
+    "killed":      "stopped",
+    "die":         "rest",
+    "dying":       "resting",
+    "dead":        "still",
+    "wound":       "touch",
+    "wounded":     "touched",
+    "stab":        "point toward",
+    "stabbing":    "pointing toward",
+    "bite":        "nuzzle",
+    "biting":      "nuzzling",
+    "claw":        "reach with paw",
+    "clawing":     "reaching with paw",
+    "shoot":       "point",
+    "shooting":    "pointing",
+    "shot":        "aimed",
+    "throw":       "toss gently",
+    "throwing":    "tossing gently",
+    "crash":       "land",
+    "crashing":    "landing",
+    "crashed":     "landed",
+    "grab":        "hold",
+    "grabbing":    "holding",
+    "shatter":     "scatter",
+    "shattering":  "scattering",
+    "shattered":   "scattered",
+    "rip":         "open",
+    "ripping":     "opening",
+    "ripped":      "opened",
+    "torn":        "open",
+    "tear":        "open",
+    "tearing":     "opening",
+    # weapons
+    "weapon":      "tool",
+    "weapons":     "tools",
+    "sword":       "wand",
+    "swords":      "wands",
+    "gun":         "magic wand",
+    "guns":        "magic wands",
+    "knife":       "stick",
+    "knives":      "sticks",
+    "blade":       "edge",
+    "blades":      "edges",
+    "arrow":       "beam",
+    "arrows":      "beams",
+    "bomb":        "glowing orb",
+    "bombs":       "glowing orbs",
+    # dark / scary themes
+    "blood":       "sparkle",
+    "bloody":      "glowing",
+    "gore":        "color",
+    "dark":        "mysterious",
+    "darkness":    "mystery",
+    "evil":        "mischievous",
+    "villain":     "antagonist",
+    "enemy":       "rival",
+    "enemies":     "rivals",
+    "threat":      "challenge",
+    "threatening": "challenging",
+    "danger":      "adventure",
+    "dangerous":   "exciting",
+    "scary":       "exciting",
+    "horrifying":  "surprising",
+    "horror":      "surprise",
+    "terror":      "excitement",
+    "terrifying":  "exciting",
+    "scream":      "cheer",
+    "screaming":   "cheering",
+    "screamed":    "cheered",
+    "pain":        "challenge",
+    "painful":     "challenging",
+    "suffer":      "struggle",
+    "suffering":   "struggling",
+    "hurt":        "challenge",
+    "hurting":     "challenging",
+    "corpse":      "figure",
+    "body":        "character",
+    "bleed":       "glow",
+    "bleeding":    "glowing",
+    # business / marketing words that can falsely trigger NSFW filters
+    "negative":    "critical",
+    "damage":      "affect",
+    "damaged":     "affected",
+    "damages":     "affects",
+    "damaging":    "affecting",
+    "unhappy":     "unsatisfied",
+    "invisible":   "overlooked",
+    "low":         "modest",
+    "poor":        "modest",
+    "bad":         "modest",
+    "worst":       "least-preferred",
+    "lose":        "miss out",
+    "losing":      "missing out",
+    "lost":        "missed",
+    "competition": "marketplace",
+    "competitors": "other businesses",
+    "ranked":      "listed",
+    "ranking":     "listing",
+    "ranked low":  "listed lower",
+}
+
+# Error message keywords that indicate an NSFW content rejection
+_NSFW_ERROR_KEYWORDS = {
+    "nsfw", "content policy", "safety", "inappropriate",
+    "violates", "policy", "content filter", "flagged",
+    "offensive", "harmful", "adult content",
+}
+
+# Prefix/suffix appended to all prompts to signal family-friendly intent
+_SAFE_PREFIX = (
+    "Children's Pixar-style 3D animated movie scene, "
+    "family-friendly, G-rated, safe for all ages, wholesome cartoon: "
+)
+_SAFE_SUFFIX = (
+    " Bright, colorful, cheerful animation. No violence, no dark themes. "
+    "Suitable for children."
+)
+
+# Regex pattern built once at import time from the replacements dict
+_NSFW_PATTERN = re.compile(
+    r'\b(' + '|'.join(re.escape(k) for k in _ACTION_REPLACEMENTS) + r')\b',
+    flags=re.IGNORECASE,
+)
+
+
+def sanitize_prompt(text: str, level: int = 1) -> str:
+    """Return a family-friendly version of *text* at the requested sanitization level.
+
+    level 1 — add safe prefix/suffix only (minimal change, preserves detail)
+    level 2 — also replace trigger words via _ACTION_REPLACEMENTS
+    level 3 — ultra-minimal: prefix + first 12 words of text + suffix
+    """
+    if level >= 2:
+        def _replace(m):
+            key = m.group(0).lower()
+            replacement = _ACTION_REPLACEMENTS.get(key, m.group(0))
+            # Preserve original capitalisation of first letter
+            if m.group(0)[0].isupper():
+                return replacement.capitalize()
+            return replacement
+        text = _NSFW_PATTERN.sub(_replace, text)
+
+    if level >= 3:
+        text = " ".join(text.split()[:12])
+
+    return _SAFE_PREFIX + text + _SAFE_SUFFIX
+
+
+def is_nsfw_error(error_msg: str) -> bool:
+    """Return True if the error string indicates an NSFW content rejection."""
+    lower = (error_msg or "").lower()
+    return any(kw in lower for kw in _NSFW_ERROR_KEYWORDS)
 
 
 # ── Thread-safe print ─────────────────────────────────────────────────────────
@@ -153,7 +347,7 @@ def poll_job(task_id: str, label: str) -> tuple:
         time.sleep(POLL_INTERVAL)
         try:
             resp  = requests.get(JOBS_STATUS_URL, headers=GET_HEADERS, params=params, timeout=30)
-            data  = resp.json().get("data", {})
+            data  = resp.json().get("data") or {}
             state = data.get("state", "").lower()
 
             if state == "success":
@@ -195,7 +389,9 @@ def download_file(url: str, output_path: Path) -> bool:
 
 def run_composite(shot: dict, bg_map: dict, char_map: dict,
                   composite_path: Path) -> tuple:
-    """Generate one composite image. Returns (shot_id, url, None) or (shot_id, None, error)."""
+    """Generate one composite image with NSFW auto-retry.
+    Returns (shot_id, url, None) or (shot_id, None, error).
+    """
     sid = shot["shot_id"]
     t0  = time.time()
 
@@ -212,61 +408,98 @@ def run_composite(shot: dict, bg_map: dict, char_map: dict,
     if not input_urls:
         return sid, None, "No image_urls found for this shot"
 
-    prompt = (
-        f"Composited animation scene: {shot.get('action', 'characters in location')}. "
-        f"Pixar-style 3D animation, cinematic 16:9 composition, "
-        f"high quality render, no text, no UI elements."
-    )
+    base_action = shot.get("action", "characters in location")
 
-    task_id, err = submit_job("flux-2/pro-image-to-image", {
-        "input_urls":   input_urls,
-        "prompt":       prompt,
-        "aspect_ratio": "16:9",
-        "resolution":   "1K",
-    })
-    if not task_id:
-        return sid, None, f"Submit failed: {err}"
+    for attempt in range(1, MAX_NSFW_RETRIES + 1):
+        prompt = sanitize_prompt(base_action, level=attempt)
 
-    tprint(f"  [{sid}] composite submitted → taskId: {task_id[:16]}...")
+        if attempt > 1:
+            tprint(f"  [{sid}] composite retry {attempt}/{MAX_NSFW_RETRIES} "
+                   f"(sanitization level {attempt})...")
 
-    url, err = poll_job(task_id, f"{sid}/composite")
-    if not url:
+        task_id, err = submit_job("flux-2/pro-image-to-image", {
+            "input_urls":   input_urls,
+            "prompt":       prompt,
+            "aspect_ratio": "16:9",
+            "resolution":   "1K",
+        })
+
+        if not task_id:
+            if is_nsfw_error(err) and attempt < MAX_NSFW_RETRIES:
+                tprint(f"  [{sid}] composite NSFW flag on submit — will retry with safer prompt")
+                continue
+            return sid, None, f"Submit failed: {err}"
+
+        tprint(f"  [{sid}] composite submitted (attempt {attempt}) → taskId: {task_id[:16]}...")
+
+        url, err = poll_job(task_id, f"{sid}/composite")
+
+        if url:
+            download_file(url, composite_path)
+            tprint(f"  [{sid}] composite done ({fmt_elapsed(t0)}) → composites/{sid}.png")
+            return sid, url, None
+
+        if is_nsfw_error(err) and attempt < MAX_NSFW_RETRIES:
+            tprint(f"  [{sid}] composite NSFW flag on poll — will retry with safer prompt")
+            continue
+
+        # Non-NSFW failure — don't retry
         return sid, None, err
 
-    download_file(url, composite_path)
-    tprint(f"  [{sid}] composite done ({fmt_elapsed(t0)}) → composites/{sid}.png")
-    return sid, url, None
+    return sid, None, f"NSFW filter blocked after {MAX_NSFW_RETRIES} attempts"
 
 
 # ── Phase 2 worker: sora-2-image-to-video (parallel — taskId-based) ───────────
 
 def run_video(shot: dict, composite_url: str, clip_path: Path) -> tuple:
-    """Generate one Sora 2 video clip. Returns (shot_id, True, None) or (shot_id, False, error)."""
+    """Generate one Sora 2 video clip with NSFW auto-retry.
+    Returns (shot_id, True, None) or (shot_id, False, error).
+    """
     sid = shot["shot_id"]
     t0  = time.time()
 
-    task_id, err = submit_job("sora-2-image-to-video", {
-        "prompt":            shot.get("veo_prompt", shot.get("action", "")),
-        "image_urls":        [composite_url],
-        "aspect_ratio":      VIDEO_ASPECT_RATIO,
-        "n_frames":          VIDEO_N_FRAMES,
-        "remove_watermark":  VIDEO_REMOVE_WATERMARK,
-        "upload_method":     "s3",
-    })
-    if not task_id:
-        return sid, False, f"Submit failed: {err}"
+    base_prompt = shot.get("veo_prompt", shot.get("action", ""))
 
-    tprint(f"  [{sid}] video submitted   → taskId: {task_id[:16]}...")
+    for attempt in range(1, MAX_NSFW_RETRIES + 1):
+        prompt = sanitize_prompt(base_prompt, level=attempt)
 
-    url, err = poll_job(task_id, f"{sid}/video")
-    if not url:
+        if attempt > 1:
+            tprint(f"  [{sid}] video retry {attempt}/{MAX_NSFW_RETRIES} "
+                   f"(sanitization level {attempt})...")
+
+        task_id, err = submit_job("sora-2-image-to-video", {
+            "prompt":           prompt,
+            "image_urls":       [composite_url],
+            "aspect_ratio":     VIDEO_ASPECT_RATIO,
+            "n_frames":         VIDEO_N_FRAMES,
+            "remove_watermark": VIDEO_REMOVE_WATERMARK,
+            "upload_method":    "s3",
+        })
+
+        if not task_id:
+            if is_nsfw_error(err) and attempt < MAX_NSFW_RETRIES:
+                tprint(f"  [{sid}] video NSFW flag on submit — will retry with safer prompt")
+                continue
+            return sid, False, f"Submit failed: {err}"
+
+        tprint(f"  [{sid}] video submitted (attempt {attempt})   → taskId: {task_id[:16]}...")
+
+        url, err = poll_job(task_id, f"{sid}/video")
+
+        if url:
+            if download_file(url, clip_path):
+                tprint(f"  [{sid}] video done ({fmt_elapsed(t0)}) → clips/{sid}.mp4")
+                return sid, True, None
+            return sid, False, "Download failed"
+
+        if is_nsfw_error(err) and attempt < MAX_NSFW_RETRIES:
+            tprint(f"  [{sid}] video NSFW flag on poll — will retry with safer prompt")
+            continue
+
+        # Non-NSFW failure — don't retry
         return sid, False, err
 
-    if download_file(url, clip_path):
-        tprint(f"  [{sid}] video done ({fmt_elapsed(t0)}) → clips/{sid}.mp4")
-        return sid, True, None
-
-    return sid, False, "Download failed"
+    return sid, False, f"NSFW filter blocked after {MAX_NSFW_RETRIES} attempts"
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -333,7 +566,8 @@ def main():
         skipped = [s["shot_id"] for s in all_shots if s not in pending]
         print(f"  Mode    : bulk  ({len(pending)} pending, {len(skipped)} already done)")
 
-    print(f"  Video   : sora-2-image-to-video  (n_frames: {VIDEO_N_FRAMES}, aspect: {VIDEO_ASPECT_RATIO})\n")
+    print(f"  Video   : sora-2-image-to-video  (n_frames: {VIDEO_N_FRAMES}, aspect: {VIDEO_ASPECT_RATIO})")
+    print(f"  NSFW    : auto-retry up to {MAX_NSFW_RETRIES}x with progressively safer prompts\n")
 
     if skipped:
         print(f"Skipping {len(skipped)} shot(s) with existing clips: {', '.join(skipped)}")
